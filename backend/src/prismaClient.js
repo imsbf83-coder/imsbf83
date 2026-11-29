@@ -284,6 +284,11 @@ const SCHEMA = {
       student: { type: 'belongsTo', model: 'student', foreignKey: 'studentId' },
     },
   },
+  institutePost: {
+    defaults: { sanctioned: 0, filled: 0, sortOrder: 0, createdAt: () => new Date(), updatedAt: () => new Date() },
+    uniques: [['id']],
+    relations: {},
+  },
 };
 
 const DATE_FIELDS = new Set([

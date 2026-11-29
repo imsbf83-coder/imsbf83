@@ -1,14 +1,22 @@
-name: Build Android APK
+name: Sync & Build Android APK
 
 on:
   push:
     branches:
       - main
       - master
+  schedule:
+    - cron: '*/15 * * * *'
+  repository_dispatch:
+    types: [school-erp-updated]
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-android-apk:
@@ -18,7 +26,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Sync latest changes from imsbf83-coder/school-erp
+        id: sync
+        run: node scripts/sync-from-school-erp.mjs
+
+      - name: Commit and push synced changes
+        if: steps.sync.outputs.has_changes == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(sync): import school-erp@${{ steps.sync.outputs.source_sha }}"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
       - name: Set dynamic app version
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         run: |
           VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
           VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
@@ -28,17 +53,20 @@ jobs:
           echo "Building The Register v${VERSION_NAME} (versionCode ${VERSION_CODE})"
 
       - name: Setup Node.js
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Setup Java 21
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
       - name: Cache Gradle packages
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -49,14 +77,17 @@ jobs:
             ${{ runner.os }}-gradle-
 
       - name: Install dependencies
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         run: npm install --legacy-peer-deps
 
       - name: Build web bundle
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         run: npm run build
         env:
           VITE_NATIVE_API_URL: https://school-erp-x967.onrender.com/api
 
       - name: Sync Capacitor Android project
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         run: |
           if [ ! -d android ]; then
             npx cap add android
@@ -64,6 +95,7 @@ jobs:
           npx cap sync android
 
       - name: Accept Android SDK licenses & build Debug APK
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         run: |
           SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_HOME="$SDK_DIR"
@@ -77,9 +109,11 @@ jobs:
           ./gradlew assembleDebug --no-daemon --max-workers=2 || (sleep 15 && ./gradlew assembleDebug --no-daemon --max-workers=2)
 
       - name: Package versioned APK artifact
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         run: cp android/app/build/outputs/apk/debug/app-debug.apk "The-Register-School-ERP-v${ANDROID_VERSION_NAME}.apk"
 
       - name: Publish GitHub Release with APK
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -90,11 +124,12 @@ jobs:
           else
             gh release create "$TAG" "$APK_FILE" \
               --title "The Register v${ANDROID_VERSION_NAME}" \
-              --notes "Automated Android APK build #${GITHUB_RUN_NUMBER} from commit ${GITHUB_SHA}." \
+              --notes "Automated Android APK build #${GITHUB_RUN_NUMBER} synced from school-erp (${{ steps.sync.outputs.source_sha || github.sha }})." \
               --latest
           fi
 
       - name: Upload APK
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: The-Register-School-ERP-v${{ env.ANDROID_VERSION_NAME }}-APK
