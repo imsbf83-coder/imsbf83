@@ -65,6 +65,29 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Ensure persistent Android debug signing keystore
+        if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
+        run: |
+          if [ ! -f android/app/debug.keystore ]; then
+            mkdir -p android/app
+            keytool -genkeypair -v \
+              -keystore android/app/debug.keystore \
+              -storetype PKCS12 \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=The Register Debug,O=IMSBF83,C=PK"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add android/app/debug.keystore
+            git commit -m "chore(android): persist debug signing keystore for in-place updates"
+            git pull --rebase origin "${GITHUB_REF_NAME:-main}"
+            git push origin "HEAD:${GITHUB_REF_NAME:-main}"
+          fi
+
       - name: Cache Gradle packages
         if: github.event_name != 'schedule' || steps.sync.outputs.has_changes == 'true'
         uses: actions/cache@v4
