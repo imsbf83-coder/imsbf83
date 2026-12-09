@@ -289,6 +289,41 @@ const SCHEMA = {
     uniques: [['id']],
     relations: {},
   },
+  question: {
+    defaults: { createdAt: () => new Date(), updatedAt: () => new Date() },
+    uniques: [['id']],
+    relations: {},
+  },
+  chapter: {
+    defaults: { createdAt: () => new Date(), updatedAt: () => new Date() },
+    uniques: [['id']],
+    relations: {},
+  },
+  subject: {
+    defaults: { createdAt: () => new Date(), updatedAt: () => new Date() },
+    uniques: [['id']],
+    relations: {},
+  },
+  blueprint: {
+    defaults: { createdAt: () => new Date(), updatedAt: () => new Date() },
+    uniques: [['id']],
+    relations: {},
+  },
+  blueprintItem: {
+    defaults: { createdAt: () => new Date(), updatedAt: () => new Date() },
+    uniques: [['id']],
+    relations: {},
+  },
+  generatedPaper: {
+    defaults: { createdAt: () => new Date(), updatedAt: () => new Date() },
+    uniques: [['id']],
+    relations: {},
+  },
+  paperQuestion: {
+    defaults: { createdAt: () => new Date(), updatedAt: () => new Date() },
+    uniques: [['id']],
+    relations: {},
+  },
 };
 
 const DATE_FIELDS = new Set([
