@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import client from '../api/client';
 import PageHeader from '../components/PageHeader';
 import { ReportToolbar, ReportTitle, ClassPicker } from '../components/reportKit';
@@ -42,19 +42,28 @@ export default function Reports() {
           inside .print-area. */}
       <style>{`
         @media print {
+          @page { size: A4 landscape; margin: 8mm; }
           body * { visibility: hidden; }
           .print-area, .print-area * { visibility: visible; }
           .print-area { position: absolute; inset: 0; width: 100%; }
-          /* The report tables scroll horizontally on screen; printing
-             should lay the whole table out flat instead of showing (or
-             worse, printing) that scrollbar. */
-          .print-area .overflow-x-auto {
+          .print-area .overflow-x-auto, .print-area .sec-list-scroll {
             overflow: visible !important;
+            max-height: none !important;
           }
-          .print-area .overflow-x-auto::-webkit-scrollbar {
-            display: none;
-          }
+          .print-area .overflow-x-auto::-webkit-scrollbar,
+          .print-area .sec-list-scroll::-webkit-scrollbar { display: none; }
+          .print-area .sec-table { width: 100% !important; min-width: 0 !important; table-layout: fixed !important; font-size: 10px !important; }
+          .print-area .sec-table th, .print-area .sec-table td { padding: 2px 4px !important; font-size: 9px !important; white-space: normal !important; word-break: break-word !important; min-width: 0 !important; max-width: none !important; }
+          .print-area .sec-table th, .print-area .sec-table td { overflow: hidden; }
+          .print-area .sec-table .p-nowrap, .print-area .sec-table .p-nowrap * { white-space: nowrap !important; }
+          .print-area .name-2line, .print-area .father-2line { display: -webkit-box !important; -webkit-line-clamp: 2 !important; -webkit-box-orient: vertical !important; overflow: hidden !important; }
+          .print-area .sec-slide { display: none !important; }
         }
+        .name-2line, .father-2line { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .sec-list-scroll { scrollbar-width: thin; scrollbar-color: #9ca3af #e5e7eb; }
+        .sec-list-scroll::-webkit-scrollbar { height: 14px; width: 12px; }
+        .sec-list-scroll::-webkit-scrollbar-track { background: #e5e7eb; }
+        .sec-list-scroll::-webkit-scrollbar-thumb { background: #9ca3af; border-radius: 8px; border: 2px solid #e5e7eb; }
       `}</style>
 
       <div className="flex flex-wrap gap-2 mb-6 print:hidden">
@@ -90,12 +99,70 @@ export default function Reports() {
 
 // Shared toolbar with Print + CSV export, used by every report below.
 // Moved to components/reportKit.jsx so the exam reports can use them too.
+// Shared helpers for the report tables below.
+// "2026-11-27T00:00:00.000Z" -> "27-11-2026" (read straight off the string,
+// no timezone shift — same trick Students.jsx uses for its dates).
+const fmtDay = (iso) => (iso ? `${String(iso).slice(8, 10)}-${String(iso).slice(5, 7)}-${String(iso).slice(0, 4)}` : '');
+const groupLabel = (g) => (g === 'COMPUTER' ? 'Computer' : g === 'BIOLOGY' ? 'Biology' : '');
+const orphanLabel = (s) => (s === 'SINGLE' ? 'Single' : s === 'DOUBLE' ? 'Double' : '');
+
+// B-Form, CNIC and phone numbers must print as full digits. The database can
+// hand these back in scientific notation ("6.11017E+12") — as a JS number or
+// as a string — which is why some rows show mangled values. Convert the
+// scientific forms back to plain digits; normal digit strings pass through.
+const plainNum = (v) => {
+  if (v === null || v === undefined || v === '') return '';
+  const s = String(v).trim();
+  if (!s) return '';
+  if (/[eE]\+?\d+$/.test(s)) {
+    const n = Number(s);
+    return Number.isNaN(n) ? s : String(Math.round(n));
+  }
+  return s;
+};
+
 // ---- 1. Class / Section List — a printable roll for one or more classes ----
+const SECTION_LIST_COLUMNS = [
+  { key: 'class',    label: 'Class',          group: 'Basics',   locked: true },
+  { key: 'sr',       label: 'S.R. #',         group: 'Basics' },
+  { key: 'admNo',    label: 'Admn #',         group: 'Identity' },
+  { key: 'name',     label: 'Student Name',   group: 'Identity', locked: true },
+  { key: 'father',   label: 'Father Name',    group: 'Identity' },
+  { key: 'bForm',    label: 'B-Form No.',     group: 'Documents' },
+  { key: 'cnic',     label: 'Father CNIC',    group: 'Documents' },
+  { key: 'dob',      label: 'Date of Birth',  group: 'Personal' },
+  { key: 'contact',  label: 'Contact No.',    group: 'Personal' },
+  { key: 'religion', label: 'Religion',       group: 'Personal', off: true },
+  { key: 'group',    label: 'Group',          group: 'Status',   off: true },
+  { key: 'orphan',   label: 'Orphan Status',  group: 'Status',   off: true },
+  { key: 'address',  label: 'Address',        group: 'Personal', off: true },
+];
+// Print: fixed percentage widths so short columns stay narrow and the whole
+// sheet fits on one landscape A4 per class instead of spilling across pages.
+const PRINT_W = { class: 'w-[9%]', sr: 'w-[6%]', admNo: 'w-[8%]', bForm: 'w-[10%]', cnic: 'w-[10%]', dob: 'w-[8%]', contact: 'w-[10%]', religion: 'w-[8%]', group: 'w-[6%]', orphan: 'w-[8%]' };
+const P_NOWRAP = ['class', 'sr', 'admNo', 'bForm', 'cnic', 'dob', 'contact', 'religion', 'group', 'orphan'];
+const SECTION_COLS_KEY = 'report.sectionList.columns.v1';
+function defaultSectionCols() {
+  return SECTION_LIST_COLUMNS.reduce((a, c) => { if (!c.locked) a[c.key] = !c.off; return a; }, {});
+}
+function loadSectionCols() {
+  try {
+    const raw = localStorage.getItem(SECTION_COLS_KEY);
+    if (!raw) return defaultSectionCols();
+    return { ...defaultSectionCols(), ...JSON.parse(raw) };
+  } catch { return defaultSectionCols(); }
+}
+
 function SectionListReport({ classes }) {
   const [classIds, setClassIds] = useState([]);
   const [section, setSection] = useState('');
   const [students, setStudents] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [visibleCols, setVisibleCols] = useState(loadSectionCols);
+  const [colsOpen, setColsOpen] = useState(false);
+  const scrollRef = useRef(null);
+  const [slideRatio, setSlideRatio] = useState(0);
+  const [canSlide, setCanSlide] = useState(false);
 
   useEffect(() => {
     if (classes.length && classIds.length === 0) setClassIds([String(classes[0].id)]);
@@ -103,8 +170,6 @@ function SectionListReport({ classes }) {
 
   const sectionOptions = sectionsForMany(classes, classIds);
 
-  // Un-ticking a class can leave a section selected that no longer exists in
-  // any of the remaining ones, which would silently report zero students.
   useEffect(() => {
     if (section && !sectionOptions.includes(section)) setSection('');
   }, [classIds]);
@@ -132,30 +197,97 @@ function SectionListReport({ classes }) {
 
   const selectedClasses = classes.filter((c) => classIds.includes(String(c.id)));
   const title = selectedClasses.map((c) => c.name).join(', ') || 'Class';
+  const cols = SECTION_LIST_COLUMNS.filter((c) => c.locked || visibleCols[c.key]);
+
+  function setColVisible(key, val) {
+    const next = { ...visibleCols, [key]: val };
+    setVisibleCols(next);
+    try { localStorage.setItem(SECTION_COLS_KEY, JSON.stringify(next)); } catch {}
+  }
+  function setAllCols(val) {
+    const next = {};
+    SECTION_LIST_COLUMNS.forEach((c) => { if (!c.locked) next[c.key] = val; });
+    setVisibleCols(next);
+    try { localStorage.setItem(SECTION_COLS_KEY, JSON.stringify(next)); } catch {}
+  }
+
+  // Slide bar sync with horizontal scrollbar
+  function measureScroll() {
+    const el = scrollRef.current; if (!el) return;
+    const max = el.scrollWidth - el.clientWidth;
+    setCanSlide(max > 0);
+    setSlideRatio(max > 0 ? el.scrollLeft / max : 0);
+  }
+  useEffect(() => { measureScroll(); const t = setTimeout(measureScroll, 60); return () => clearTimeout(t); }, [cols, students]);
+  function slideTo(ratio) {
+    const el = scrollRef.current; if (!el) return;
+    el.scrollTo({ left: ratio * (el.scrollWidth - el.clientWidth), behavior: 'smooth' });
+  }
+
+
+  // Split helpers: B-Form/CNIC 5+8, Contact 3+7. Names wrap per word.
+  function splitNum(v, first) {
+    const d = plainNum(v);
+    if (!d) return '—';
+    const clean = d.replace(/\D/g, '');
+    if (clean.length <= first) return clean || d;
+    return (<><span className="block">{clean.slice(0, first)}</span><span className="block">{clean.slice(first)}</span></>);
+  }
+  function wrapName(v) {
+    const t = (v || '').trim();
+    if (!t) return '—';
+    return <span title={t}>{t}</span>;
+  }
+
+  function rowValue(s, key, idx) {
+    switch (key) {
+      case 'class': { const cn = s.class?.name || '—'; const sec = (s.section || '').trim(); return sec ? `${cn}${sec}` : cn; }
+      case 'sr': return s.rollNumber || '—';
+      case 'admNo': return s.admissionNumber;
+      case 'name': return wrapName(`${s.firstName || ''} ${s.lastName || ''}`);
+      case 'father': return wrapName(s.guardianName || '');
+      case 'bForm': return splitNum(s.bFormNumber, 5);
+      case 'cnic': return splitNum(s.fatherCnic, 5);
+      case 'dob': return s.dateOfBirth ? fmtDay(s.dateOfBirth) : '—';
+      case 'contact': return splitNum(s.guardianPhone, 3);
+      case 'religion': return s.religion || '—';
+      case 'group': return groupLabel(s.studentGroup) || '—';
+      case 'orphan': return orphanLabel(s.orphanStatus) || '—';
+      case 'address': return s.address || '—';
+      default: return '—';
+    }
+  }
 
   function handleExport() {
+    const csvCols = [
+      cols.find((c) => c.key === 'class') && { key: 'className', label: 'Class' },
+      { key: 'section', label: 'Section' },
+      ...cols.filter((c) => c.key !== 'class').map((c) => ({ key: c.key, label: c.label })),
+    ].filter(Boolean);
     exportRowsToCSV(
       `class-list-${title.replace(/[,\s]+/g, '-') || 'class'}${section ? `-${section}` : ''}.csv`,
-      [
-        { key: 'rollNumber', label: 'Roll No.' },
-        { key: 'admissionNumber', label: 'Admission No.' },
-        { key: 'name', label: 'Name' },
-        { key: 'fatherName', label: 'Father Name' },
-        { key: 'contactNo', label: 'Contact No.' },
-        { key: 'className', label: 'Class' },
-        { key: 'section', label: 'Section' },
-      ],
-      students.map((s) => ({
-        rollNumber: s.rollNumber || '',
-        admissionNumber: s.admissionNumber,
-        name: `${s.firstName} ${s.lastName}`,
-        fatherName: s.guardianName,
-        contactNo: s.guardianPhone || '',
+      csvCols,
+      students.map((s, idx) => ({
         className: s.class?.name || '',
         section: s.section || '',
+        class: s.class?.name || '',
+        sr: s.rollNumber || '',
+        admNo: s.admissionNumber,
+        name: `${s.firstName} ${s.lastName}`,
+        father: s.guardianName || '',
+        bForm: plainNum(s.bFormNumber),
+        cnic: plainNum(s.fatherCnic),
+        dob: s.dateOfBirth ? fmtDay(s.dateOfBirth) : '',
+        contact: plainNum(s.guardianPhone),
+        religion: s.religion || '',
+        group: groupLabel(s.studentGroup),
+        orphan: orphanLabel(s.orphanStatus),
+        address: s.address || '',
       }))
     );
   }
+
+  const colGroups = SECTION_LIST_COLUMNS.reduce((acc, c) => { (acc[c.group] ??= []).push(c); return acc; }, {});
 
   return (
     <div>
@@ -175,45 +307,75 @@ function SectionListReport({ classes }) {
             </select>
           </div>
         )}
+
+        <div className="relative">
+          <label className="block text-sm text-slate2 mb-1">Columns</label>
+          <button type="button" onClick={() => setColsOpen((o) => !o)}
+            className="border border-ink/20 rounded-md px-3 py-2 bg-white text-sm">
+            Columns &#9662;
+          </button>
+          {colsOpen && (
+            <div className="absolute right-0 top-full mt-2 w-64 bg-white border border-ink/20 rounded-lg shadow-lg p-4 z-50">
+              <div className="flex gap-2 mb-3">
+                <button type="button" className="text-xs px-2 py-1 border border-ink/20 rounded" onClick={() => setAllCols(true)}>All</button>
+                <button type="button" className="text-xs px-2 py-1 border border-ink/20 rounded" onClick={() => setAllCols(false)}>Essential only</button>
+                <button type="button" className="text-xs px-2 py-1 border border-ink/20 rounded ml-auto" onClick={() => { const d = defaultSectionCols(); setVisibleCols(d); try { localStorage.setItem(SECTION_COLS_KEY, JSON.stringify(d)); } catch {} }}>Reset</button>
+              </div>
+              {Object.entries(colGroups).map(([gname, gcols]) => (
+                <div key={gname} className="mb-2">
+                  <div className="text-[11px] tracking-wide text-slate2 mb-1">{gname}</div>
+                  {gcols.map((c) => (
+                    <label key={c.key} className={`flex items-center gap-2 px-1 py-1 text-sm ${c.locked ? 'opacity-50' : 'cursor-pointer'}`}>
+                      <input type="checkbox" disabled={c.locked} checked={c.locked ? true : !!visibleCols[c.key]}
+                        onChange={(e) => setColVisible(c.key, e.target.checked)} />
+                      <span>{c.label}</span>
+                      {c.locked && <span className="ml-auto text-[11px] text-slate2">always shown</span>}
+                    </label>
+                  ))}
+                </div>
+              ))}
+              <button type="button" className="w-full mt-2 text-sm px-3 py-2 border border-ink/20 rounded-md" onClick={() => setColsOpen(false)}>Done</button>
+            </div>
+          )}
+        </div>
       </div>
 
       <ReportTitle>Class List — {title}{section ? ` (Section ${section})` : ''}</ReportTitle>
       <ReportToolbar onExportCSV={handleExport} count={students.length} noun="student" />
 
-      <div className="bg-white border border-ink/10 rounded-lg overflow-hidden">
-        <table className="register-table w-full text-sm">
+      <div ref={scrollRef} onScroll={measureScroll} tabIndex={0}
+        className="sec-list-scroll bg-white border border-ink/10 rounded-lg overflow-x-scroll">
+        <table className="register-table sec-table w-full text-xs" style={{ minWidth: Math.max(760, cols.length * 120) }}>
           <thead>
             <tr className="border-b border-ink/10 text-left">
-              <th className="px-4 py-3">Roll No.</th>
-              <th className="px-4 py-3">Admission No.</th>
-              <th className="px-4 py-3">Name</th>
-              <th className="px-4 py-3">Father Name</th>
-              <th className="px-4 py-3">Contact No.</th>
-              {selectedClasses.length > 1 && <th className="px-4 py-3">Class</th>}
-              {!section && sectionOptions.length > 0 && <th className="px-4 py-3">Section</th>}
+              {cols.map((c) => (
+                <th key={c.key} className={`px-2 py-2 text-xs ${c.key === 'sr' ? 'w-10 text-center' : ''} ${c.key === 'address' ? 'min-w-[280px] max-w-[340px]' : ''} ${['name','father'].includes(c.key) ? 'min-w-[110px]' : ''} ${['bForm','cnic'].includes(c.key) ? 'min-w-[80px]' : ''} ${c.key === 'contact' ? 'min-w-[70px]' : ''} ${PRINT_W[c.key] || ''} ${P_NOWRAP.includes(c.key) ? 'p-nowrap' : ''}`}>{c.label}</th>
+              ))}
             </tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr><td className="px-4 py-6 text-slate2" colSpan={7}>Loading…</td></tr>
+              <tr><td className="px-2 py-6 text-slate2" colSpan={cols.length}>Loading…</td></tr>
             ) : students.length === 0 ? (
-              <tr><td className="px-4 py-6 text-slate2" colSpan={7}>No students in the selected class(es).</td></tr>
+              <tr><td className="px-2 py-6 text-slate2" colSpan={cols.length}>No students in the selected class(es).</td></tr>
             ) : (
-              students.map((s) => (
+              students.map((s, idx) => (
                 <tr key={s.id} className="border-b border-ink/5 last:border-0">
-                  <td className="px-4 py-3 font-mono text-xs">{s.rollNumber || '—'}</td>
-                  <td className="px-4 py-3 font-mono text-xs">{s.admissionNumber}</td>
-                  <td className="px-4 py-3">{s.firstName} {s.lastName}</td>
-                  <td className="px-4 py-3 text-slate2">{s.guardianName}</td>
-                  <td className="px-4 py-3 text-slate2">{s.guardianPhone || '—'}</td>
-                  {selectedClasses.length > 1 && <td className="px-4 py-3 text-slate2">{s.class?.name || '—'}</td>}
-                  {!section && sectionOptions.length > 0 && <td className="px-4 py-3 text-slate2">{s.section || '—'}</td>}
+                  {cols.map((c) => (
+                    <td key={c.key} className={`px-2 py-2 text-sm ${c.key === 'sr' ? 'font-mono text-xs text-center' : ''} ${c.key === 'admNo' ? 'font-mono text-xs' : ''} ${c.key === 'dob' ? 'whitespace-nowrap text-xs' : ''} ${['address','name','father','bForm','cnic','contact'].includes(c.key) ? 'whitespace-normal align-top' : 'text-slate2 text-xs'} ${c.key === 'address' ? 'min-w-[280px] max-w-[340px] text-sm' : ''} ${['name','father'].includes(c.key) ? 'min-w-[110px]' : ''} ${['bForm','cnic'].includes(c.key) ? 'font-mono min-w-[80px]' : ''} ${c.key === 'contact' ? 'font-mono min-w-[70px]' : ''} ${PRINT_W[c.key] || ''} ${P_NOWRAP.includes(c.key) ? 'p-nowrap' : ''}`}>{c.key === 'name' || c.key === 'father' ? <span className={c.key === 'name' ? 'name-2line' : 'father-2line'}>{rowValue(s, c.key, idx)}</span> : rowValue(s, c.key, idx)}</td>
+                  ))}
                 </tr>
               ))
             )}
           </tbody>
         </table>
       </div>
+      {canSlide && (
+        <input type="range" min={0} max={1000} value={Math.round(slideRatio * 1000)}
+          onChange={(e) => slideTo(Number(e.target.value) / 1000)}
+          className="sec-slide print:hidden w-full mt-2 cursor-pointer"
+          aria-label="Slide to see hidden columns" />
+      )}
     </div>
   );
 }

@@ -82,6 +82,39 @@ function normOrphanStatus(raw) {
   return v; // falls through to the isIn check, reported as a clear error
 }
 
+// Date cells in a CSV arrive in whatever form the register they were copied
+// from used: ISO ("2014-03-12"), register order ("12-03-2014", "12/03/2014" —
+// day first, the way Pakistani registers write dates), no-year ("12-03"), or
+// Excel's own date number ("44927"). This parses them all into a UTC-midnight
+// Date so a date cell can never make a whole row fail an import.
+//   returns a Date  -> parsed
+//   returns null    -> cell was empty (fine)
+//   returns undefined -> present but unreadable (reported per row)
+function tryDay(yyyy, mm, dd) {
+  const d = new Date(Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd)));
+  // real-calendar check: "31-02-2014" rolls over to 1 March — reject it
+  if (d.getUTCFullYear() !== Number(yyyy) || d.getUTCMonth() !== Number(mm) - 1 || d.getUTCDate() !== Number(dd)) return undefined;
+  return d;
+}
+
+function parseImportDate(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  // 5-6 digit number = Excel serial (days since 1899-12-30, Excel's epoch).
+  // 4 digits are deliberately NOT matched here: "2014" is a year, not a serial.
+  if (/^\d{5,6}$/.test(s)) {
+    const d = new Date(Date.parse('1899-12-30T00:00:00Z') + Number(s) * 86400000);
+    return d.getUTCFullYear() >= 1900 && d.getUTCFullYear() <= 2100 ? d : undefined;
+  }
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);       // 2014-03-12
+  if (m) return tryDay(m[1], m[2], m[3]);
+  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);           // 12-03-2014 (day first)
+  if (m) return tryDay(m[3], m[2], m[1]);
+  m = s.match(/^(\d{1,2})[-/.](\d{1,2})$/);                       // 12-03 -> this year
+  if (m) return tryDay(String(new Date().getFullYear()), m[2], m[1]);
+  return undefined;
+}
+
 // ---------- GET /students ----------
 
 router.get('/', async (req, res, next) => {
@@ -326,8 +359,11 @@ router.post('/', createStudentValidation, async (req, res, next) => {
 });
 
 // ---------- POST /students/import ----------
-// Bulk-creates new students from CSV rows. Each row is independent — one
-// bad row is reported and skipped rather than failing the whole import.
+// Bulk upserts students from CSV rows: a row whose admission number is
+// already on file UPDATES that student (so re-importing the register
+// refreshes data instead of failing); any other row CREATES a new one.
+// Each row is independent — one bad row is reported and skipped rather
+// than failing the whole import.
 // Body: { rows: [{ admissionNumber, firstName, lastName, gender,
 //   guardianName, guardianPhone, dateOfBirth, className, section,
 //   bFormNumber, fatherCnic, religion, address, studentGroup, orphanStatus }] }
@@ -343,7 +379,7 @@ router.post(
       }
 
       const { rows } = req.body;
-      const results = { created: 0, failed: 0, errors: [] };
+      const results = { created: 0, updated: 0, failed: 0, errors: [] };
 
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
@@ -352,30 +388,24 @@ router.post(
           if (!r.firstName || !r.lastName || !r.guardianName || !r.className) {
             throw new Error('Missing a required field (Student Name, Father Name, Class)');
           }
-          // Gender is optional in the CSV — defaults to Male when left
-          // blank, matching the "Add student" form's own default.
-          const gender = r.gender ? String(r.gender).trim().toUpperCase() : 'MALE';
-          if (!['MALE', 'FEMALE', 'OTHER'].includes(gender)) {
-            throw new Error('Gender must be Male, Female, or Other (or left blank for Male)');
+          // Gender is optional in the CSV. On a NEW student it defaults to
+          // Male (matching the "Add student" form); on an EXISTING student a
+          // blank cell must leave the saved gender alone, otherwise every
+          // re-import would overwrite real data with "Male".
+          const gender = r.gender ? String(r.gender).trim().toUpperCase() : '';
+          if (gender && !['MALE', 'FEMALE', 'OTHER'].includes(gender)) {
+            throw new Error('Gender must be Male, Female, or Other (or left blank)');
           }
 
           const cls = await prisma.class.findUnique({ where: { name: r.className } });
           if (!cls) throw new Error(`Class "${r.className}" does not exist — create it first`);
 
-          let admissionNumber = r.admissionNumber ? String(r.admissionNumber).trim() : '';
-          if (admissionNumber) {
-            const existing = await prisma.student.findUnique({ where: { admissionNumber } });
-            if (existing) throw new Error(`Admission number ${admissionNumber} already exists`);
-          } else {
-            admissionNumber = `STU-${Date.now()}-${i}`;
-          }
+          const admissionNumber = r.admissionNumber ? String(r.admissionNumber).trim() : '';
+          const existing = admissionNumber ? await prisma.student.findUnique({ where: { admissionNumber } }) : null;
 
-          let dateOfBirth;
-          if (r.dateOfBirth) {
-            dateOfBirth = new Date(r.dateOfBirth);
-            if (Number.isNaN(dateOfBirth.getTime())) {
-              throw new Error('Date of Birth is not a valid date (use YYYY-MM-DD)');
-            }
+          let dateOfBirth = parseImportDate(r.dateOfBirth);
+          if (dateOfBirth === undefined) {
+            throw new Error('Date of Birth is not a valid date (use YYYY-MM-DD, DD-MM-YYYY, or an Excel date)');
           }
 
           const studentGroupRaw = normStudentGroup(r.studentGroup);
@@ -388,28 +418,54 @@ router.post(
             throw new Error('Orphan Status must be None, Single, or Double');
           }
 
-          await prisma.student.create({
-            data: {
-              admissionNumber,
+          if (existing) {
+            // Upsert: only non-blank cells are written, so a blank spot in
+            // the CSV can never erase data that's already on the student's
+            // file (blank gender / group / orphan status are skipped; a
+            // written "None" still correctly records "not an orphan").
+            const update = {
               firstName: r.firstName.trim(),
               lastName: r.lastName.trim(),
-              gender,
-              classId: cls.id,
-              section: r.section || null,
               guardianName: r.guardianName.trim(),
-              guardianPhone: r.guardianPhone || null,
-              dateOfBirth,
-              bFormNumber: r.bFormNumber || null,
-              fatherCnic: r.fatherCnic || null,
-              religion: r.religion || null,
-              registrationNumber: r.registrationNumber || null,
-              address: r.address || null,
-              studentGroup: studentGroupRaw || null,
-              orphanStatus: orphanStatusRaw,
-            },
-          });
+              classId: cls.id,
+            };
+            if (gender) update.gender = gender;
+            if (r.guardianPhone) update.guardianPhone = String(r.guardianPhone).trim();
+            if (dateOfBirth) update.dateOfBirth = dateOfBirth;
+            if (r.section) update.section = String(r.section).trim();
+            if (r.bFormNumber) update.bFormNumber = String(r.bFormNumber).trim();
+            if (r.fatherCnic) update.fatherCnic = String(r.fatherCnic).trim();
+            if (r.religion) update.religion = String(r.religion).trim();
+            if (r.registrationNumber) update.registrationNumber = String(r.registrationNumber).trim();
+            if (r.address) update.address = String(r.address).trim();
+            if (studentGroupRaw) update.studentGroup = studentGroupRaw;
+            if (String(r.orphanStatus || '').trim()) update.orphanStatus = orphanStatusRaw;
 
-          results.created++;
+            await prisma.student.update({ where: { id: existing.id }, data: update });
+            results.updated++;
+          } else {
+            await prisma.student.create({
+              data: {
+                admissionNumber: admissionNumber || `STU-${Date.now()}-${i}`,
+                firstName: r.firstName.trim(),
+                lastName: r.lastName.trim(),
+                gender: gender || 'MALE',
+                classId: cls.id,
+                section: r.section || null,
+                guardianName: r.guardianName.trim(),
+                guardianPhone: r.guardianPhone || null,
+                dateOfBirth,
+                bFormNumber: r.bFormNumber || null,
+                fatherCnic: r.fatherCnic || null,
+                religion: r.religion || null,
+                registrationNumber: r.registrationNumber || null,
+                address: r.address || null,
+                studentGroup: studentGroupRaw || null,
+                orphanStatus: orphanStatusRaw,
+              },
+            });
+            results.created++;
+          }
         } catch (err) {
           results.failed++;
           results.errors.push({ row: rowNum, admissionNumber: r.admissionNumber || '(auto)', message: err.message });

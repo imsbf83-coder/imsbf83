@@ -53,6 +53,21 @@ function isMatricClass(name) {
   return /(^|\D)(9|10)(\D|$)/.test(n) || /\b(ix|x|ninth|tenth|matric)\b/.test(n);
 }
 
+// CNIC / phone numbers must print as full digits. The database can hand these
+// back in scientific notation ("3.83031E+12") — as a JS number or as a string
+// — which mangles large values. Convert the scientific forms back to plain
+// digits; normal digit strings pass through untouched.
+function plainNum(v) {
+  if (v === null || v === undefined || v === '') return '';
+  const s = String(v).trim();
+  if (!s) return '';
+  if (/[eE]\+?\d+$/.test(s)) {
+    const n = Number(s);
+    return Number.isNaN(n) ? s : String(Math.round(n));
+  }
+  return s;
+}
+
 const emptyForm = {
   admissionNumber: '',
   firstName: '',
@@ -541,7 +556,7 @@ export default function Students() {
       isMatricClass(s.class?.name) ? (s.registrationNumber || '') : '',
       s.religion || '',
       s.guardianName || '',
-      s.guardianPhone || '',
+      plainNum(s.guardianPhone),
       s.orphanStatus || '',
       s.status || '',
     ]);
@@ -891,7 +906,7 @@ export default function Students() {
       {bulkMessage && <p className="text-present text-sm mb-4">{bulkMessage}</p>}
 
       <div className="bg-white border border-ink/10 rounded-lg overflow-x-auto">
-        <table className="register-table w-full text-sm min-w-[1360px]">
+        <table className="register-table w-full text-sm min-w-[1440px]">
           <thead>
             <tr className="border-b border-ink/10 text-left">
               <th className="px-4 py-3">
@@ -908,6 +923,7 @@ export default function Students() {
               <th className="px-4 py-3">Group</th>
               <th className="px-4 py-3">FBISE Reg. No.</th>
               <th className="px-4 py-3">Father Name</th>
+              <th className="px-4 py-3">Father CNIC</th>
               <th className="px-4 py-3">Religion</th>
               <th className="px-4 py-3">Orphan</th>
               <th className="px-4 py-3">Bus Route</th>
@@ -918,9 +934,9 @@ export default function Students() {
           </thead>
           <tbody>
             {loading ? (
-              <tr><td className="px-4 py-6 text-slate2" colSpan={14}>Loading…</td></tr>
+              <tr><td className="px-4 py-6 text-slate2" colSpan={15}>Loading…</td></tr>
             ) : students.length === 0 ? (
-              <tr><td className="px-4 py-6 text-slate2" colSpan={14}>No students found.</td></tr>
+              <tr><td className="px-4 py-6 text-slate2" colSpan={15}>No students found.</td></tr>
             ) : (
               students.map((s, idx) => (
                 <tr key={s.id} className="border-b border-ink/5 last:border-0">
@@ -950,6 +966,7 @@ export default function Students() {
                     {isMatricClass(s.class?.name) ? (s.registrationNumber || '—') : '—'}
                   </td>
                   <td className="px-4 py-3 text-slate2">{s.guardianName}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate2">{plainNum(s.fatherCnic) || '—'}</td>
                   <td className="px-4 py-3 text-slate2">{s.religion || '—'}</td>
                   <td className="px-4 py-3">
                     {s.orphanStatus === 'DOUBLE' ? (
